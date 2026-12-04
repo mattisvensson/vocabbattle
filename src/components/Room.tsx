@@ -148,6 +148,7 @@ function Scoreboard({ view }: { view: GameView }) {
                 <div className="text-xs font-extrabold uppercase tracking-wider opacity-70">
                   {view.phase === "finished" ? "" : asker ? t("quizmaster") : t("guesser")}
                   {p.streak >= 2 && <span className="ml-1 text-tomato">🔥×{p.streak}</span>}
+                  {p.misses >= 2 && <span className="ml-1">🃏</span>}
                 </div>
               </div>
               <div className="text-3xl font-black tabular-nums">

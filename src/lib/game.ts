@@ -1,4 +1,15 @@
-import { AVATARS, REACTIONS, ROUND_MS, TAUNTS, type TauntId } from "./constants";
+import {
+  AVATARS,
+  BLITZ_MS,
+  COMEBACK_EXTRA_MS,
+  EVENTS,
+  REACTIONS,
+  ROUND_MS,
+  SPEED_MS,
+  TAUNTS,
+  type EventId,
+  type TauntId,
+} from "./constants";
 import { CATEGORIES, VOCAB, VOCAB_BY_ID, type CategoryId, type Vocab } from "./vocab";
 
 export type Direction = "en-es" | "es-en" | "mix";
@@ -19,6 +30,8 @@ type Player = {
   direction: Direction;
   score: number;
   streak: number;
+  /** consecutive wrong answers – unlocks the comeback joker */
+  misses: number;
   lastSeen: number;
 };
 
@@ -26,7 +39,12 @@ type Round = {
   vocabId: string;
   from: "en" | "es";
   taunt: TauntId | null;
+  startedAt: number;
+  duration: number;
   deadline: number;
+  /** 0 = none, 1 = free hint + extra time, 2 = additionally double points */
+  comeback: 0 | 1 | 2;
+  tiebreak: boolean;
   hintUsed: boolean;
   draft: string;
   choices: string[] | null;
@@ -41,8 +59,11 @@ export type RoundResult = {
   points: number;
   winnerId: string;
   answererId: string;
-  bonus: boolean;
+  bonuses: Bonus[];
+  tiebreak: boolean;
 };
+
+export type Bonus = "speed" | "double" | "comeback";
 
 type Reaction = { id: number; from: string; emoji: string; at: number };
 
@@ -63,11 +84,16 @@ type Room = {
   turn: number;
   reactions: Reaction[];
   reactionSeq: number;
+  /** special rule for the current turn */
+  event: EventId | null;
+  /** sudden death after a tie: who answered their random word correctly in the current pair */
+  tiebreak: { level: 1 | 2 | 3; correct: Record<string, boolean> } | null;
 };
 
 const REVEAL_MS = 7_000;
 const ROOM_TTL_MS = 6 * 60 * 60 * 1000;
 const HAND_SIZE = 3;
+const EVENT_CHANCE = 0.25;
 
 // Survive dev hot reloads and keep a single store across route bundles.
 const g = globalThis as unknown as { __vocabRooms?: Map<string, Room> };
@@ -85,6 +111,7 @@ export class GameError extends Error {
       | "waitOpponent"
       | "notYourTurn"
       | "notYourCard"
+      | "noHint"
       | "unknown",
     public status = 400,
   ) {
@@ -129,6 +156,7 @@ function newPlayer(name: unknown, avatar: unknown): Player {
     direction: "mix",
     score: 0,
     streak: 0,
+    misses: 0,
     lastSeen: now(),
   };
 }
@@ -155,6 +183,8 @@ export function createRoom(name: unknown, avatar: unknown) {
     turn: 0,
     reactions: [],
     reactionSeq: 0,
+    event: null,
+    tiebreak: null,
   };
   rooms.set(code, room);
   return { code, token: host.token };
@@ -243,12 +273,67 @@ function drawHand(room: Room) {
   room.hand = hand.map((v) => v.id);
 }
 
+function randomLevel() {
+  return (Math.floor(Math.random() * 3) + 1) as 1 | 2 | 3;
+}
+
+/** Random unused word, preferably of the given level – nobody gets to choose it. */
+function randomWord(room: Room, level: 1 | 2 | 3) {
+  let available = pool(room).filter((v) => !room.used.includes(v.id));
+  if (available.length === 0) {
+    room.used = [];
+    available = pool(room);
+  }
+  const sameLevel = available.filter((v) => v.level === level);
+  const list = sameLevel.length > 0 ? sameLevel : available;
+  return list[Math.floor(Math.random() * list.length)];
+}
+
 function startTurn(room: Room) {
-  room.phase = "picking";
   room.round = null;
   room.result = null;
   room.turn += 1;
+  if (room.tiebreak) {
+    room.event = null;
+    room.hand = [];
+    beginRound(room, randomWord(room, room.tiebreak.level), null);
+    return;
+  }
+  room.phase = "picking";
+  room.event = room.turn > 1 && Math.random() < EVENT_CHANCE ? EVENTS[Math.floor(Math.random() * EVENTS.length)] : null;
   drawHand(room);
+}
+
+function beginRound(room: Room, vocab: Vocab, taunt: TauntId | null) {
+  const answerer = answererOf(room);
+  // The answerer's own learning direction decides which way the word is asked.
+  const dir = answerer.direction;
+  const from = dir === "en-es" ? "en" : dir === "es-en" ? "es" : Math.random() < 0.5 ? "en" : "es";
+  const to = from === "en" ? "es" : "en";
+  const tiebreak = room.tiebreak !== null;
+  const comeback = tiebreak ? 0 : answerer.misses >= 3 ? 2 : answerer.misses >= 2 ? 1 : 0;
+  const duration = (room.event === "blitz" ? BLITZ_MS : ROUND_MS) + (comeback ? COMEBACK_EXTRA_MS : 0);
+  room.used.push(vocab.id);
+  room.round = {
+    vocabId: vocab.id,
+    from,
+    taunt,
+    startedAt: now(),
+    duration,
+    deadline: now() + duration,
+    comeback,
+    tiebreak,
+    hintUsed: false,
+    draft: "",
+    choices: room.settings.mode === "choice" ? buildChoices(vocab, to) : null,
+  };
+  room.hand = [];
+  room.phase = "answering";
+}
+
+function hintAllowed(room: Room, round: Round) {
+  if (round.tiebreak) return false;
+  return room.event !== "nohint" || round.comeback > 0;
 }
 
 function answererOf(room: Room) {
@@ -268,23 +353,41 @@ function finishRound(room: Room, given: string, timeout: boolean) {
   const asker = room.players.find((p) => p.id === room.askerId)!;
 
   const verdict = timeout ? "timeout" : check(given, expected);
-  let points: number;
+  const right = verdict === "correct" || verdict === "close";
+  const bonuses: Bonus[] = [];
+  let points = 0;
   let winner: Player;
-  let bonus = false;
 
-  if (verdict === "correct" || verdict === "close") {
+  if (round.tiebreak) {
+    // Sudden death: no points, only who got their word right counts.
+    room.tiebreak!.correct[answerer.id] = right;
+    winner = right ? answerer : asker;
+  } else if (right) {
     answerer.streak += 1;
+    answerer.misses = 0;
     points = vocab.level;
     if (room.settings.mode === "choice") points = Math.max(1, points - 1);
-    if (round.hintUsed) points = Math.max(1, points - 1);
-    if (answerer.streak >= 3) {
+    if (round.hintUsed && !round.comeback) points = Math.max(1, points - 1);
+    if (now() - round.startedAt <= SPEED_MS) {
       points += 1;
-      bonus = true;
+      bonuses.push("speed");
+    }
+    if (round.comeback === 2) {
+      points *= 2;
+      bonuses.push("comeback");
+    } else if (room.event === "double") {
+      points *= 2;
+      bonuses.push("double");
     }
     winner = answerer;
   } else {
     answerer.streak = 0;
+    answerer.misses += 1;
     points = 1;
+    if (room.event === "double") {
+      points *= 2;
+      bonuses.push("double");
+    }
     winner = asker;
   }
   winner.score += points;
@@ -298,7 +401,8 @@ function finishRound(room: Room, given: string, timeout: boolean) {
     points,
     winnerId: winner.id,
     answererId: answerer.id,
-    bonus,
+    bonuses,
+    tiebreak: round.tiebreak,
   };
   room.round = null;
   room.phase = "reveal";
@@ -306,10 +410,27 @@ function finishRound(room: Room, given: string, timeout: boolean) {
 }
 
 function advanceAfterReveal(room: Room) {
-  const leader = room.players.find((p) => p.score >= room.settings.target);
-  if (leader) {
-    room.phase = "finished";
-    return;
+  const [first, second] = room.players;
+  // `first` always answers first, so only decide once `second` has answered too –
+  // that way both players always had the same number of answer turns.
+  if (room.result?.answererId === second.id) {
+    if (room.tiebreak) {
+      const a = room.tiebreak.correct[first.id];
+      const b = room.tiebreak.correct[second.id];
+      if (a !== b) {
+        (a ? first : second).score += 1; // deciding point
+        room.tiebreak = null;
+        room.phase = "finished";
+        return;
+      }
+      room.tiebreak = { level: randomLevel(), correct: {} };
+    } else if (room.players.some((p) => p.score >= room.settings.target)) {
+      if (first.score !== second.score) {
+        room.phase = "finished";
+        return;
+      }
+      room.tiebreak = { level: randomLevel(), correct: {} };
+    }
   }
   room.askerId = answererOf(room).id; // swap roles
   startTurn(room);
@@ -386,9 +507,11 @@ export function act(code: string, token: unknown, action: Action) {
       room.players.forEach((p) => {
         p.score = 0;
         p.streak = 0;
+        p.misses = 0;
       });
       room.used = [];
       room.turn = 0;
+      room.tiebreak = null;
       // Guest asks first – host gets the first question.
       room.askerId = room.players[1].id;
       startTurn(room);
@@ -398,22 +521,7 @@ export function act(code: string, token: unknown, action: Action) {
       if (room.phase !== "picking" || me.id !== room.askerId) throw new GameError("notYourTurn");
       if (!room.hand.includes(action.vocabId)) throw new GameError("notYourCard");
       const vocab = VOCAB_BY_ID.get(action.vocabId)!;
-      // The answerer's own learning direction decides which way the word is asked.
-      const dir = answererOf(room).direction;
-      const from = dir === "en-es" ? "en" : dir === "es-en" ? "es" : Math.random() < 0.5 ? "en" : "es";
-      const to = from === "en" ? "es" : "en";
-      room.used.push(vocab.id);
-      room.round = {
-        vocabId: vocab.id,
-        from,
-        taunt: TAUNTS.find((id) => id === action.taunt) ?? null,
-        deadline: now() + ROUND_MS,
-        hintUsed: false,
-        draft: "",
-        choices: room.settings.mode === "choice" ? buildChoices(vocab, to) : null,
-      };
-      room.hand = [];
-      room.phase = "answering";
+      beginRound(room, vocab, TAUNTS.find((id) => id === action.taunt) ?? null);
       break;
     }
     case "draft": {
@@ -424,6 +532,7 @@ export function act(code: string, token: unknown, action: Action) {
     }
     case "hint": {
       if (room.phase !== "answering" || !room.round || me.id === room.askerId) throw new GameError("notYourTurn");
+      if (!hintAllowed(room, room.round)) throw new GameError("noHint");
       room.round.hintUsed = true;
       break;
     }
@@ -447,9 +556,12 @@ export function act(code: string, token: unknown, action: Action) {
       room.phase = "lobby";
       room.askerId = null;
       room.result = null;
+      room.tiebreak = null;
+      room.event = null;
       room.players.forEach((p) => {
         p.score = 0;
         p.streak = 0;
+        p.misses = 0;
       });
       break;
     }
@@ -484,6 +596,8 @@ function view(room: Room, me: Player) {
     settings: room.settings,
     askerId: room.askerId,
     turn: room.turn,
+    event: room.event,
+    tiebreak: room.tiebreak !== null,
     players: room.players.map((p) => ({
       id: p.id,
       name: p.name,
@@ -491,6 +605,7 @@ function view(room: Room, me: Player) {
       direction: p.direction,
       score: p.score,
       streak: p.streak,
+      misses: p.misses,
       online: t - p.lastSeen < 6000,
     })),
     hand: amAsker ? room.hand.map((id) => VOCAB_BY_ID.get(id)!) : [],
@@ -504,6 +619,10 @@ function view(room: Room, me: Player) {
             category: vocab.category,
             taunt: round.taunt,
             deadline: round.deadline,
+            duration: round.duration,
+            comeback: round.comeback,
+            tiebreak: round.tiebreak,
+            hintAllowed: hintAllowed(room, round),
             hintUsed: round.hintUsed,
             choices: round.choices,
             // the asker sees everything, the answerer only gets the hint once requested

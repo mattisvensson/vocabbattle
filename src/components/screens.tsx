@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { Direction, Settings } from "@/lib/game";
-import { ROUND_MS, TAUNTS, type TauntId } from "@/lib/constants";
+import { TAUNTS, type TauntId } from "@/lib/constants";
 import { useI18n, type T } from "@/lib/i18n";
 import { CATEGORIES } from "@/lib/vocab";
 import type { Ctx } from "./Room";
@@ -168,6 +168,27 @@ export function Lobby({ view, send }: Ctx) {
   );
 }
 
+// ---------------------------------------------------------------- Specials
+
+/** Announces this turn's event and an answerer's comeback joker. */
+function Specials({ event, comeback }: { event: Ctx["view"]["event"]; comeback: number }) {
+  const { t } = useI18n();
+  if (!event && !comeback) return null;
+  return (
+    <div className="flex flex-col items-center gap-2">
+      {event && <div className="brut-sm pop-in wiggle bg-lemon px-4 py-2 text-center text-lg font-black">{t(`ev_${event}`)}</div>}
+      {comeback > 0 && (
+        <div className="brut-sm pop-in bg-mint px-4 py-2 text-center font-black">{t(comeback === 2 ? "comeback2" : "comeback1")}</div>
+      )}
+    </div>
+  );
+}
+
+/** Comeback level the answerer will get when the next round starts (mirrors the server rule). */
+function upcomingComeback(misses: number) {
+  return misses >= 3 ? 2 : misses >= 2 ? 1 : 0;
+}
+
 // ---------------------------------------------------------------- Picking
 
 export function Picking({ view, send }: Ctx) {
@@ -175,10 +196,13 @@ export function Picking({ view, send }: Ctx) {
   const { other } = names(view);
   const amAsker = view.meId === view.askerId;
   const [taunt, setTaunt] = useState<TauntId | null>(null);
+  const answerer = view.players.find((p) => p.id !== view.askerId);
+  const specials = <Specials event={view.event} comeback={upcomingComeback(answerer?.misses ?? 0)} />;
 
   if (!amAsker) {
     return (
       <div className="flex flex-col items-center gap-6 py-10 text-center">
+        {specials}
         <div className="relative h-40 w-64">
           {[0, 1, 2].map((i) => (
             <div
@@ -209,6 +233,8 @@ export function Picking({ view, send }: Ctx) {
           </p>
         )}
       </div>
+
+      {specials}
 
       <div className="grid gap-4 sm:grid-cols-3">
         {view.hand.map((v, i) => (
@@ -253,9 +279,9 @@ export function Picking({ view, send }: Ctx) {
 
 // ---------------------------------------------------------------- Answering
 
-function TimerBar({ deadline, now }: { deadline: number; now: number }) {
+function TimerBar({ deadline, duration, now }: { deadline: number; duration: number; now: number }) {
   const left = Math.max(0, deadline - now);
-  const pct = (left / ROUND_MS) * 100;
+  const pct = (left / duration) * 100;
   const danger = left < 5000;
   return (
     <div className="brut-sm relative h-8 overflow-hidden bg-white">
@@ -270,21 +296,28 @@ function TimerBar({ deadline, now }: { deadline: number; now: number }) {
   );
 }
 
-function PromptCard({ round }: { round: NonNullable<Ctx["view"]["round"]> }) {
+function PromptCard({ round, event }: { round: NonNullable<Ctx["view"]["round"]>; event: Ctx["view"]["event"] }) {
   const { t } = useI18n();
   return (
-    <Card color="grape" className="pop-in relative text-center">
-      <div className="text-sm font-extrabold uppercase tracking-widest text-white">
-        {FLAG[round.from]} {t(`lang_${round.from}`)} → {FLAG[round.to]} {t(`lang_${round.to}`)}
-      </div>
-      <div className="my-3 break-words text-5xl font-black text-white [text-shadow:3px_3px_0_var(--color-ink)] sm:text-6xl">
-        {round.prompt}
-      </div>
-      <Chilis level={round.level} />
-      {round.taunt && (
-        <div className="brut-sm absolute -right-2 -top-5 rotate-6 bg-lemon px-3 py-1 text-sm font-black">„{t(round.taunt)}“</div>
+    <>
+      {round.tiebreak ? (
+        <div className="brut-sm pop-in wiggle bg-tomato px-4 py-2 text-center text-lg font-black text-white">{t("tiebreak")}</div>
+      ) : (
+        <Specials event={event} comeback={round.comeback} />
       )}
-    </Card>
+      <Card color="grape" className="pop-in relative text-center">
+        <div className="text-sm font-extrabold uppercase tracking-widest text-white">
+          {FLAG[round.from]} {t(`lang_${round.from}`)} → {FLAG[round.to]} {t(`lang_${round.to}`)}
+        </div>
+        <div className="my-3 break-words text-5xl font-black text-white [text-shadow:3px_3px_0_var(--color-ink)] sm:text-6xl">
+          {round.prompt}
+        </div>
+        <Chilis level={round.level} />
+        {round.taunt && (
+          <div className="brut-sm absolute -right-2 -top-5 rotate-6 bg-lemon px-3 py-1 text-sm font-black">„{t(round.taunt)}“</div>
+        )}
+      </Card>
+    </>
   );
 }
 
@@ -299,8 +332,8 @@ export function Answering({ view, send, serverNow }: Ctx) {
     const who = `${other?.avatar} ${other?.name}`;
     return (
       <div className="flex flex-col gap-5">
-        <TimerBar deadline={round.deadline} now={now} />
-        <PromptCard round={round} />
+        <TimerBar deadline={round.deadline} duration={round.duration} now={now} />
+        <PromptCard round={round} event={view.event} />
         <div className="brut-sm bg-white p-3 text-center font-bold">
           {t("solution")} <span className="font-black text-grape">{round.answer}</span> {round.hint?.emoji}
           {round.hintUsed && <span className="ml-2 text-tomato">{t("hintWasUsed")}</span>}
@@ -347,8 +380,8 @@ function AnswerInput({ view, send, now }: Pick<Ctx, "view" | "send"> & { now: nu
 
   return (
     <div className="flex flex-col gap-5">
-      <TimerBar deadline={round.deadline} now={now} />
-      <PromptCard round={round} />
+      <TimerBar deadline={round.deadline} duration={round.duration} now={now} />
+      <PromptCard round={round} event={view.event} />
 
       {round.choices ? (
         <div className="grid grid-cols-2 gap-3">
@@ -388,9 +421,11 @@ function AnswerInput({ view, send, now }: Pick<Ctx, "view" | "send"> & { now: nu
             💡 {round.hint.emoji} <span className="font-mono tracking-widest">{round.hint.mask}</span>
           </div>
         ) : (
-          <Button color="white" className="text-base" onClick={() => send({ type: "hint" })}>
-            {t("buyHint")}
-          </Button>
+          round.hintAllowed && (
+            <Button color="white" className="text-base" onClick={() => send({ type: "hint" })}>
+              {round.comeback ? t("freeHint") : t("buyHint")}
+            </Button>
+          )
         )}
         {!round.choices && <span className="text-sm font-semibold opacity-60">{t("tolerance")}</span>}
       </div>
@@ -438,11 +473,15 @@ export function Reveal({ view, send, serverNow }: Ctx) {
         )}
       </div>
 
-      <div className="brut-sm pop-in bg-white px-5 py-3 text-xl font-black [animation-delay:200ms]">
-        {winner.avatar} {iWon ? t("youGet", { n: r.points }) : t("theyGet", { name: winner.name, n: r.points })} {pts}
-        {r.bonus && ` ${t("streakBonus")}`}
-        {r.verdict !== "correct" && r.verdict !== "close" && ` ${t("meanQuestion")}`}
-      </div>
+      {r.tiebreak ? (
+        <div className="brut-sm pop-in bg-white px-5 py-3 text-center text-xl font-black [animation-delay:200ms]">{t("tiebreak")}</div>
+      ) : (
+        <div className="brut-sm pop-in bg-white px-5 py-3 text-center text-xl font-black [animation-delay:200ms]">
+          {winner.avatar} {iWon ? t("youGet", { n: r.points }) : t("theyGet", { name: winner.name, n: r.points })} {pts}
+          {r.verdict !== "correct" && r.verdict !== "close" && ` ${t("meanQuestion")}`}
+          {r.bonuses.map((b) => ` ${t(`bonus_${b}`)}`)}
+        </div>
+      )}
 
       <Button color="pink" onClick={() => send({ type: "next" })}>
         {t("next", { n: Math.ceil(left / 1000) })}
